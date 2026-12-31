@@ -1,5 +1,5 @@
-"""IBEX Radar – private, CSV-based research and paper trading."""
-import csv, io, os, re, json, sqlite3, math, hmac, unicodedata, threading
+"""IBEX Radar – research and paper trading with authenticated JSON quote feed."""
+import os, re, json, sqlite3, math, hmac, unicodedata, threading
 from datetime import datetime, date, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -46,6 +46,12 @@ def fail(msg,status=400): return jsonify(error=msg),status
 @app.before_request
 def auth():
     if request.path=="/health": return
+    if request.path=="/api/quotes" and request.method=="POST":
+        secret=os.getenv("RADAR_INGEST_TOKEN","")
+        supplied=request.headers.get("Authorization","")
+        if len(secret)<24: return fail("Canal automático sin configurar",503)
+        if not hmac.compare_digest(supplied.encode(),("Bearer "+secret).encode()): return fail("Token de recepción incorrecto",401)
+        return
     if not PASSWORD:
         if os.getenv("RENDER"): return Response("Configura APP_PASSWORD para acceder.",503)
         return
@@ -74,46 +80,54 @@ def num(s):
         v=float(s)*mul
         return v if math.isfinite(v) else None
     except ValueError: return None
-def parse_csv(raw,session):
-    try: content=raw.decode("utf-8-sig")
-    except UnicodeDecodeError: content=raw.decode("cp1252")
-    try: dialect=csv.Sniffer().sniff(content[:5000],delimiters=",;\t")
-    except csv.Error: dialect=csv.excel
-    reader=csv.reader(io.StringIO(content),dialect)
-    headers=next(reader,[])
-    h=[norm(x) for x in headers]
-    def pick(row,*names):
-        for name in names:
-            if norm(name) in h:
-                i=h.index(norm(name))
-                return row[i].strip() if i<len(row) else ""
-        return ""
-    if not any(x in h for x in ("simbolo","symbol","ticker")) or not any(x in h for x in ("ultimo","last","price","precio")):
-        raise ValueError("CSV sin columnas Símbolo y Último. Exporta todas las pestañas de Investing.")
-    out={}; warnings=[]
-    for row in reader:
-        if not any(row): continue
-        t=pick(row,"Símbolo","Symbol","Ticker").upper().replace(".MC","")
-        p=num(pick(row,"Último","Last","Price","Precio"))
-        market=pick(row,"Mercado","Exchange","Market")
-        if not t or p is None or p<=0:
-            warnings.append(f"{t or 'Fila sin símbolo'}: precio no válido");continue
-        def n(*names): return num(pick(row,*names))
-        q={"ticker":t,"name":pick(row,"Nombre","Name") or t,"market":market,"sector":SECTORS.get(t,"Otros / sin clasificar"),"price":p,
-           "bid":n("Compra","Bid"),"ask":n("Venta","Ask"),"open":n("Apertura","Open"),"prev":n("Anterior","Prev. Close","Previous Close"),
-           "high":n("Máximo","High"),"low":n("Mínimo","Low"),"change":n("% var.","Change %","Chg %"),"volume":n("Vol.","Volume"),
-           "avgvol":n("Vol. promedio (3m)","Avg. Volume (3m)"),"cap":n("Cap. mercado","Market Cap"),
-           "technical":{k:pick(row,*v) for k,v in {"5m":["5 minutos","5 Minutes"],"15m":["15 minutos","15 Minutes"],"30m":["30 minutos","30 Minutes"],"1h":["1 hora","1 Hour"],"5h":["5 horas","5 Hours"],"day":["Diario","Daily"]}.items()},
-           "session":session,"time":pick(row,"Fecha/Hora","Time","Date/Time"),"imported":now().isoformat()}
-        if q["change"] is None and q["prev"] and q["prev"]>0: q["change"]=(p/q["prev"]-1)*100
-        ts=None
-        if re.fullmatch(r"\d{1,2}:\d{2}(:\d{2})?",q["time"]):
-            try: ts=datetime.fromisoformat(session+"T"+q["time"]).replace(tzinfo=TZ).isoformat()
-            except ValueError: pass
-        q["timestamp"]=ts
+def parse_quotes(payload):
+    if not isinstance(payload,dict) or not isinstance(payload.get("quotes"),list):
+        raise ValueError("Se requiere una lista de cotizaciones JSON.")
+    source=str(payload.get("source",""))
+    if source not in ("investing-browser","authorized-feed"):
+        raise ValueError("Fuente no reconocida.")
+    rows=payload["quotes"]
+    if not 1<=len(rows)<=100: raise ValueError("Lote inválido.")
+    out={}
+    for row in rows:
+        if not isinstance(row,dict): raise ValueError("Cotización inválida.")
+        t=str(row.get("ticker","")).upper()
+        if t not in SECTORS: raise ValueError("Símbolo fuera del IBEX: "+t[:20])
+        if t in out: raise ValueError("Símbolo repetido: "+t)
+        if row.get("currency")!="EUR": raise ValueError("Solo EUR.")
+        try:
+            dt=datetime.fromisoformat(str(row["timestamp"]))
+            if dt.tzinfo is None: raise ValueError()
+            dt=dt.astimezone(TZ)
+            age=(now()-dt).total_seconds()
+            if age < -15 or age>86400*7: raise ValueError()
+        except (ValueError,TypeError,KeyError,OverflowError):
+            raise ValueError("Hora de mercado inválida: "+t)
+        def n(k,positive=False):
+            v=row.get(k)
+            if v is None or v=="":return None
+            if isinstance(v,bool):raise ValueError("Dato numérico inválido: "+k)
+            try:v=float(v)
+            except (TypeError,ValueError,OverflowError):raise ValueError("Dato numérico inválido: "+k)
+            if not math.isfinite(v) or (positive and v<=0): raise ValueError("Dato numérico inválido: "+k)
+            return v
+        p=n("price",True)
+        if p is None:raise ValueError("Falta último precio: "+t)
+        market=str(row.get("market","No verificado"))[:50]
+        tech=row.get("technical",{})
+        if not isinstance(tech,dict):raise ValueError("Indicadores no válidos.")
+        q={"ticker":t,"name":str(row.get("name",t))[:100],"market":market,"sector":SECTORS[t],"price":p,
+           "currency":"EUR","source":source,"bid":n("bid",True),"ask":n("ask",True),"open":n("open",True),"prev":n("prev",True),
+           "high":n("high",True),"low":n("low",True),"change":n("change"),"volume":n("volume"),"avgvol":n("avgvol"),"cap":n("cap"),
+           "technical":{k:str(tech.get(k,""))[:30] for k in ("5m","15m","30m","1h","5h","day")},
+           "session":dt.date().isoformat(),"time":dt.strftime("%H:%M:%S"),"timestamp":dt.isoformat(),"imported":now().isoformat()}
+        if q["volume"] is not None and q["volume"]<0:raise ValueError("Volumen inválido.")
+        if q["bid"] and q["ask"] and q["bid"]>q["ask"]:raise ValueError("Horquilla inválida.")
+        if q["high"] and q["low"] and q["high"]<q["low"]:raise ValueError("Rango inválido.")
+        if q["change"] is None and q["prev"]:q["change"]=(p/q["prev"]-1)*100
         out[t]=q
-    if not out: raise ValueError("No hay cotizaciones válidas en el archivo.")
-    return out,warnings
+    return out,source
+
 def clip(v): return max(-1,min(1,v))
 SIGN={"compra fuerte":1,"compra":.6,"neutral":0,"venta":-.6,"venta fuerte":-1,"strong buy":1,"buy":.6,"sell":-.6,"strong sell":-1}
 POS=("supera previsiones","eleva previsiones","aumenta beneficio","beneficio crece","nuevo contrato","mejora recomendacion","record de beneficios")
@@ -171,19 +185,17 @@ def state():
     with db() as c:
         q=get(c,"quotes",{}); news=get(c,"news",[]); settings=get(c,"settings",{"cash":10000,"fee":1,"tax":0,"slip":0})
         return jsonify(quotes=scores(q,news),history=get(c,"history",{}),news=news,trades=get(c,"trades",[]),settings=settings,import_info=get(c,"import_info",{}),sectors=SECTORS,now=now().isoformat(),rss_configured=bool(os.getenv("NEWS_RSS_URLS")), predictions=get(c,"predictions",[]))
-@app.post("/api/import")
-def import_prices():
-    f=request.files.get("file"); session=request.form.get("session","")
-    if not f:return fail("Selecciona un CSV.")
-    try:
-        if date.fromisoformat(session)>now().date():raise ValueError("Fecha futura")
-        quotes,warnings=parse_csv(f.read(),session)
-    except (ValueError,csv.Error) as e:return fail(str(e))
+@app.post("/api/quotes")
+def receive_prices():
+    try: quotes,source=parse_quotes(request.get_json(silent=True))
+    except ValueError as e:return fail(str(e))
+    warnings=[]
+    session=max(q["session"] for q in quotes.values())
     with LOCK,db() as c:
         history=get(c,"history",{}); current=get(c,"quotes",{})
         for t,q in quotes.items():
             previous=current.get(t)
-            if previous and (previous["session"]>session or (previous.get("timestamp") and q.get("timestamp") and previous["timestamp"]>q["timestamp"])):
+            if previous and (previous["session"]>q["session"] or (previous.get("timestamp") and q.get("timestamp") and previous["timestamp"]>q["timestamp"])):
                 warnings.append(f"{t}: instantánea anterior; conservada solo en historial")
             else: current[t]=q
             if q["timestamp"]:
@@ -210,8 +222,8 @@ def import_prices():
             if key not in keys:
                 predictions.append({"ticker":q["ticker"],"session":q["session"],"time":q["timestamp"],"bucket":bucket,"entry":q["ask"],"score":q["score"],"coverage":q["coverage"],"result":None,"expired":False});keys.add(key)
         put(c,"predictions",predictions[-3000:])
-        put(c,"history",history);put(c,"quotes",current);put(c,"import_info",{"at":now().isoformat(),"session":session,"count":len(quotes),"warnings":warnings})
-    return jsonify(count=len(quotes),warnings=warnings)
+        put(c,"history",history);put(c,"quotes",current);put(c,"import_info",{"at":now().isoformat(),"session":session,"count":len(quotes),"warnings":warnings,"source":source})
+    return jsonify(count=len(quotes),warnings=warnings,source=source)
 @app.post("/api/news")
 def add_news():
     j=request.get_json(silent=True) or {}; t=str(j.get("ticker","")).upper(); title=str(j.get("title","")).strip()[:500]; session=str(j.get("session",""))
@@ -273,6 +285,7 @@ def trade():
     with LOCK,db() as c:
         q=get(c,"quotes",{}).get(t); tr=get(c,"trades",[]); s=get(c,"settings",{"cash":10000,"fee":1,"tax":0,"slip":0})
         if not q or not q["timestamp"]:return fail("Falta una cotización con hora verificable.")
+        if q.get("source")=="investing-browser" and q.get("market")!="BME":return fail("Cotización orientativa: falta horquilla de BME verificada.")
         if not j.get("historical") and not 0<=(now()-datetime.fromisoformat(q["timestamp"])).total_seconds()<=120:return fail("Cotización antigua. Activa simulación histórica expresamente.")
         if action not in ["buy","sell"]:return fail("Operación inválida")
         price=q["ask"] if action=="buy" else q["bid"]

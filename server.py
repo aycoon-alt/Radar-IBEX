@@ -30,6 +30,10 @@ GROUPS = {
     "Seguros": "MAP", "Tecnología y defensa": "IDR"
 }
 SECTORS = {t:s for s, ts in GROUPS.items() for t in ts.split()}
+DOW_GROUPS = {"Tecnología":"MSFT CSCO AAPL NVDA IBM CRM", "Financiero":"GS JPM TRV AXP V", "Salud":"MRK AMGN JNJ UNH", "Industria":"BA CAT MMM HON", "Consumo":"DIS MCD AMZN HD NKE", "Consumo básico":"KO WMT PG", "Energía":"CVX", "Materiales":"SHW", "Comunicación":"GOOGL"}
+DOW_SECTORS = {t:s for s,ts in DOW_GROUPS.items() for t in ts.split()}
+ALL_SECTORS = {**SECTORS,**DOW_SECTORS}
+def universe(t): return "dow" if t in DOW_SECTORS else "ibex"
 PASSWORD = os.getenv("APP_PASSWORD", "")
 def now(): return datetime.now(TZ)
 def db():
@@ -92,9 +96,10 @@ def parse_quotes(payload):
     for row in rows:
         if not isinstance(row,dict): raise ValueError("Cotización inválida.")
         t=str(row.get("ticker","")).upper()
-        if t not in SECTORS: raise ValueError("Símbolo fuera del IBEX: "+t[:20])
+        if t not in ALL_SECTORS: raise ValueError("Símbolo fuera del universo: "+t[:20])
         if t in out: raise ValueError("Símbolo repetido: "+t)
-        if row.get("currency")!="EUR": raise ValueError("Solo EUR.")
+        currency="USD" if t in DOW_SECTORS else "EUR"
+        if row.get("currency")!=currency: raise ValueError("Moneda incorrecta: "+t)
         try:
             dt=datetime.fromisoformat(str(row["timestamp"]))
             if dt.tzinfo is None: raise ValueError()
@@ -116,8 +121,8 @@ def parse_quotes(payload):
         market=str(row.get("market","No verificado"))[:50]
         tech=row.get("technical",{})
         if not isinstance(tech,dict):raise ValueError("Indicadores no válidos.")
-        q={"ticker":t,"name":str(row.get("name",t))[:100],"market":market,"sector":SECTORS[t],"price":p,
-           "currency":"EUR","source":source,"bid":n("bid",True),"ask":n("ask",True),"open":n("open",True),"prev":n("prev",True),
+        q={"ticker":t,"name":str(row.get("name",t))[:100],"market":market,"sector":ALL_SECTORS[t],"price":p,
+           "currency":currency,"universe":universe(t),"source":source,"bid":n("bid",True),"ask":n("ask",True),"open":n("open",True),"prev":n("prev",True),
            "high":n("high",True),"low":n("low",True),"change":n("change"),"volume":n("volume"),"avgvol":n("avgvol"),"cap":n("cap"),
            "technical":{k:str(tech.get(k,""))[:30] for k in ("5m","15m","30m","1h","5h","day")},
            "session":dt.date().isoformat(),"time":dt.strftime("%H:%M:%S"),"timestamp":dt.isoformat(),"imported":now().isoformat()}
@@ -135,30 +140,42 @@ NEG=("recorta previsiones","reduce beneficio","caida del beneficio","profit warn
 def sentiment(text):
     s=norm(text)
     return clip(sum(k in s for k in POS)-sum(k in s for k in NEG))
-def scores(quotes,news):
+def scores(quotes,news,history=None):
+    history=history or {}
     output=[]
     for t,q0 in quotes.items():
-        q=dict(q0); p=q["price"]
+        q=dict(q0); p=q["price"]; q["universe"]=universe(t)
         age=(now()-datetime.fromisoformat(q["timestamp"])).total_seconds() if q["timestamp"] else None
         q["age"]=round(age) if age is not None else None
         q["fresh"]=age is not None and 0<=age<=120
         q["spread"]=(q["ask"]-q["bid"])/p*100 if q["ask"] and q["bid"] and 0<q["bid"]<=q["ask"] else None
-        peers=[v["change"] for tk,v in quotes.items() if tk!=t and v["sector"]==q["sector"] and v["sector"]!="Otros / sin clasificar" and v["session"]==q["session"] and v["change"] is not None]
-        market=[v["change"] for tk,v in quotes.items() if tk!=t and tk in SECTORS and v["session"]==q["session"] and v["change"] is not None]
+        peers=[v["change"] for tk,v in quotes.items() if tk!=t and universe(tk)==universe(t) and v["sector"]==q["sector"] and v["sector"]!="Otros / sin clasificar" and v["session"]==q["session"] and v["change"] is not None]
+        market=[v["change"] for tk,v in quotes.items() if tk!=t and tk in ALL_SECTORS and universe(tk)==universe(t) and v["session"]==q["session"] and v["change"] is not None]
         recent=[n for n in news if n["ticker"]==t and n["session"]==q["session"]]
         tech=[SIGN[norm(q["technical"].get(k,""))] for k in ("5m","15m","1h") if norm(q["technical"].get(k,"")) in SIGN]
         vals={}
         def add(key,w,v):
             if v is not None: vals[key]={"weight":w,"value":round(clip(v),4)}
         add("Técnico",30,sum(tech)/len(tech) if tech else None)
+        if not tech and t in DOW_SECTORS:
+            end=datetime.fromisoformat(q["timestamp"])
+            points=[(datetime.fromisoformat(x["time"]),x["price"]) for x in history.get(t,[]) if x["time"].startswith(q["session"]) and x["price"]>0]
+            for minutes,weight,scale in [(5,15,.5),(15,10,1),(60,5,2)]:
+                target=end-timedelta(minutes=minutes)
+                prior=[(dt,v) for dt,v in points if target-timedelta(minutes=2)<=dt<=target]
+                if prior:
+                    _,v=max(prior)
+                    add(f"Impulso observado {minutes} min",weight,100*(p/v-1)/scale)
+
         add("Desde apertura",20,((p/q["open"]-1)*100)/1.5 if q["open"] and q["open"]>0 else None)
         add("Rango diario",10,2*(p-q["low"])/(q["high"]-q["low"])-1 if q["high"] and q["low"] and q["high"]>q["low"] else None)
         # Compare with intraday expected daily volume, linear approximation.
         ratio=None
         if q["timestamp"] and q["volume"] is not None and q["avgvol"] and q["avgvol"]>0:
             dt=datetime.fromisoformat(q["timestamp"])
-            mins=dt.hour*60+dt.minute-540
-            duration=300 if (dt.month,dt.day) in [(12,24),(12,31)] else 510
+            if t in DOW_SECTORS: dt=dt.astimezone(ZoneInfo("America/New_York"))
+            mins=dt.hour*60+dt.minute-(570 if t in DOW_SECTORS else 540)
+            duration=390 if t in DOW_SECTORS else (300 if (dt.month,dt.day) in [(12,24),(12,31)] else 510)
             if mins>=15: ratio=q["volume"]/(q["avgvol"]*min(1,mins/duration))
         q["relative_volume"]=round(ratio,2) if ratio is not None else None
         add("Volumen y dirección",15,max(0,clip((ratio-1)/2))*clip((q["change"] or 0)/.5) if ratio is not None and q["change"] is not None else None)
@@ -184,7 +201,7 @@ def index():return send_from_directory(ROOT,"index.html")
 def state():
     with db() as c:
         q=get(c,"quotes",{}); news=get(c,"news",[]); settings=get(c,"settings",{"cash":10000,"fee":1,"tax":0,"slip":0})
-        return jsonify(quotes=scores(q,news),history=get(c,"history",{}),news=news,trades=get(c,"trades",[]),settings=settings,import_info=get(c,"import_info",{}),sectors=SECTORS,now=now().isoformat(),rss_configured=bool(os.getenv("NEWS_RSS_URLS")), predictions=get(c,"predictions",[]))
+        return jsonify(quotes=scores(q,news,get(c,"history",{})),history=get(c,"history",{}),news=news,trades=get(c,"trades",[]),settings=settings,import_info=get(c,"import_info",{}),sectors=SECTORS,dow_sectors=DOW_SECTORS,feeds=get(c,"feeds",{}),now=now().isoformat(),rss_configured=bool(os.getenv("NEWS_RSS_URLS")), predictions=get(c,"predictions",[]))
 @app.post("/api/quotes")
 def receive_prices():
     try: quotes,source=parse_quotes(request.get_json(silent=True))
@@ -214,7 +231,7 @@ def receive_prices():
                 pred["result"]=round(100*(nq["bid"]/pred["entry"]-1),4)
             elif delta>1800:pred["expired"]=True
         keys={(p["ticker"],p["time"][:10],p["bucket"]) for p in predictions}
-        for q in scores(current,get(c,"news",[])):
+        for q in scores(current,get(c,"news",[]),history):
             if q["ticker"] not in quotes or q["timestamp"]!=quotes[q["ticker"]]["timestamp"] or not q["timestamp"] or not q["ask"] or not q["bid"] or not 0<q["bid"]<=q["ask"]:continue
             if q["score"] is None or q["score"]<70 or q["coverage"]<70:continue
             dt=datetime.fromisoformat(q["timestamp"]);bucket=dt.hour*4+dt.minute//15
@@ -222,7 +239,13 @@ def receive_prices():
             if key not in keys:
                 predictions.append({"ticker":q["ticker"],"session":q["session"],"time":q["timestamp"],"bucket":bucket,"entry":q["ask"],"score":q["score"],"coverage":q["coverage"],"result":None,"expired":False});keys.add(key)
         put(c,"predictions",predictions[-3000:])
-        put(c,"history",history);put(c,"quotes",current);put(c,"import_info",{"at":now().isoformat(),"session":session,"count":len(quotes),"warnings":warnings,"source":source})
+        put(c,"history",history);put(c,"quotes",current)
+        info={"at":now().isoformat(),"session":session,"count":len(quotes),"warnings":warnings,"source":source}
+        put(c,"import_info",info)
+        feeds=get(c,"feeds",{})
+        for market_key in {universe(t) for t in quotes}:
+            feeds[market_key]={**info,"count":sum(universe(t)==market_key for t in quotes)}
+        put(c,"feeds",feeds)
     return jsonify(count=len(quotes),warnings=warnings,source=source)
 @app.post("/api/news")
 def add_news():
@@ -284,6 +307,7 @@ def trade():
     except Exception:return fail("Número de acciones inválido.")
     with LOCK,db() as c:
         q=get(c,"quotes",{}).get(t); tr=get(c,"trades",[]); s=get(c,"settings",{"cash":10000,"fee":1,"tax":0,"slip":0})
+        if t in DOW_SECTORS:return fail("Simulador reservado al IBEX en euros.")
         if not q or not q["timestamp"]:return fail("Falta una cotización con hora verificable.")
         if q.get("source")=="investing-browser" and q.get("market")!="BME":return fail("Cotización orientativa: falta horquilla de BME verificada.")
         if not j.get("historical") and not 0<=(now()-datetime.fromisoformat(q["timestamp"])).total_seconds()<=120:return fail("Cotización antigua. Activa simulación histórica expresamente.")

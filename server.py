@@ -152,21 +152,21 @@ def scores(quotes,news,history=None):
         peers=[v["change"] for tk,v in quotes.items() if tk!=t and universe(tk)==universe(t) and v["sector"]==q["sector"] and v["sector"]!="Otros / sin clasificar" and v["session"]==q["session"] and v["change"] is not None]
         market=[v["change"] for tk,v in quotes.items() if tk!=t and tk in ALL_SECTORS and universe(tk)==universe(t) and v["session"]==q["session"] and v["change"] is not None]
         recent=[n for n in news if n["ticker"]==t and n["session"]==q["session"]]
-        tech=[SIGN[norm(q["technical"].get(k,""))] for k in ("5m","15m","1h") if norm(q["technical"].get(k,"")) in SIGN]
-        vals={}
+        vals={};q["momentum"]={}
         def add(key,w,v):
             if v is not None: vals[key]={"weight":w,"value":round(clip(v),4)}
-        add("Técnico",30,sum(tech)/len(tech) if tech else None)
-        if not tech and t in DOW_SECTORS:
-            end=datetime.fromisoformat(q["timestamp"])
-            points=[(datetime.fromisoformat(x["time"]),x["price"]) for x in history.get(t,[]) if x["time"].startswith(q["session"]) and x["price"]>0]
-            for minutes,weight,scale in [(5,15,.5),(15,10,1),(60,5,2)]:
-                target=end-timedelta(minutes=minutes)
-                prior=[(dt,v) for dt,v in points if target-timedelta(minutes=2)<=dt<=target]
-                if prior:
-                    _,v=max(prior)
-                    add(f"Impulso observado {minutes} min",weight,100*(p/v-1)/scale)
-
+        end=datetime.fromisoformat(q["timestamp"])
+        points=[(datetime.fromisoformat(x["time"]),x["price"]) for x in history.get(t,[]) if x["time"].startswith(q["session"]) and x["price"]>0]
+        for k,minutes,weight,scale in [("5m",5,15,.5),("15m",15,10,1),("1h",60,5,2)]:
+            # One slot per horizon. A single one-hour indicator cannot fill all 30 points.
+            target=end-timedelta(minutes=minutes)
+            prior=[(dt,v) for dt,v in points if target-timedelta(minutes=2)<=dt<=target]
+            if prior:
+                _,v=max(prior)
+                q["momentum"][k]=100*(p/v-1)
+            label=norm(q["technical"].get(k,""))
+            if label in SIGN:add(f"Técnico {minutes} min",weight,SIGN[label])
+            elif k in q["momentum"]:add(f"Impulso observado {minutes} min",weight,q["momentum"][k]/scale)
         add("Desde apertura",20,((p/q["open"]-1)*100)/1.5 if q["open"] and q["open"]>0 else None)
         add("Rango diario",10,2*(p-q["low"])/(q["high"]-q["low"])-1 if q["high"] and q["low"] and q["high"]>q["low"] else None)
         # Compare with intraday expected daily volume, linear approximation.
@@ -184,7 +184,7 @@ def scores(quotes,news,history=None):
         q["sector_change"]=peer; q["benchmark_change"]=bench
         add("Sector",10,peer/1.5 if peer is not None else None)
         add("Fortaleza relativa",5,(q["change"]-bench)/1.5 if bench is not None and q["change"] is not None else None)
-        add("Noticias",10,sum(n["sentiment"] for n in recent)/len(recent) if recent else None)
+        add("Noticias",10,sum(n["sentiment"] for n in recent)/len(recent) if recent and any(n["sentiment"]!=0 for n in recent) else None)
         coverage=sum(v["weight"] for v in vals.values())
         q["coverage"]=coverage
         q["score"]=round(50+50*sum(v["weight"]*v["value"] for v in vals.values())/100,1) if coverage>=40 else None
@@ -204,12 +204,29 @@ def state():
         return jsonify(quotes=scores(q,news,get(c,"history",{})),history=get(c,"history",{}),news=news,trades=get(c,"trades",[]),settings=settings,import_info=get(c,"import_info",{}),sectors=SECTORS,dow_sectors=DOW_SECTORS,feeds=get(c,"feeds",{}),now=now().isoformat(),rss_configured=bool(os.getenv("NEWS_RSS_URLS")), predictions=get(c,"predictions",[]))
 @app.post("/api/quotes")
 def receive_prices():
-    try: quotes,source=parse_quotes(request.get_json(silent=True))
+    payload=request.get_json(silent=True)
+    try: quotes,source=parse_quotes(payload)
     except ValueError as e:return fail(str(e))
     warnings=[]
     session=max(q["session"] for q in quotes.values())
     with LOCK,db() as c:
         history=get(c,"history",{}); current=get(c,"quotes",{})
+        ns=get(c,"news",[])
+        # Browser can supply only linked public headlines, with an explicit same-session ticker.
+        incoming=payload.get("news",[])
+        if isinstance(incoming,list):
+            seen={(n["ticker"],n["title"],n["session"]) for n in ns}
+            for item in incoming[:100]:
+                if not isinstance(item,dict):continue
+                t=item.get("ticker"); title=item.get("title"); link=item.get("url"); day=item.get("session")
+                if not isinstance(t,str) or t not in quotes or not isinstance(title,str) or not isinstance(link,str) or day!=quotes[t]["session"]:continue
+                try: u=urlparse(link)
+                except ValueError:continue
+                if u.scheme!="https" or u.netloc!="es.investing.com" or not u.path.startswith("/news/") or len(title)>300 or len(title)<15:continue
+                key=(t,title,day)
+                if key not in seen:
+                    ns.append({"ticker":t,"title":title,"session":day,"sentiment":sentiment(title),"source":"Investing · titular","url":link[:500]});seen.add(key)
+            put(c,"news",ns[-2000:])
         for t,q in quotes.items():
             previous=current.get(t)
             if previous and (previous["session"]>q["session"] or (previous.get("timestamp") and q.get("timestamp") and previous["timestamp"]>q["timestamp"])):

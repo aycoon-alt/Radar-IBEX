@@ -1,59 +1,64 @@
-import os, io, tempfile, unittest
-from datetime import timedelta
-import server
-
-HEADER='Nombre,Símbolo,Mercado,Último,Compra,Venta,Apertura,Anterior,Máximo,Mínimo,% var.,Vol.,Vol. promedio (3m),Fecha/Hora,5 minutos,15 minutos,1 hora\n'
-def fixture(price='10,00', clock='10:00:00'):
-    return (HEADER+f'Banco prueba,BBVA,BME,"{price}","9,99","10,01","9,90","9,80","10,10","9,80","2,04",2M,10M,{clock},Compra fuerte,Compra fuerte,Compra\n').encode()
-class RadarTest(unittest.TestCase):
-    def setUp(self):
-        self.tmp=tempfile.TemporaryDirectory()
-        server.DB=self.tmp.name+'/test.db';server.PASSWORD=''
-        self.client=server.app.test_client(); self.day=server.now().date().isoformat()
-    def tearDown(self): self.tmp.cleanup()
-    def upload(self,data,day=None):return self.client.post('/api/import',data={'session':day or self.day,'file':(io.BytesIO(data),'test.csv')},content_type='multipart/form-data')
-    def state(self):return self.client.get('/api/state').json
-    def test_import_scoring(self):
-        self.assertEqual(self.upload(fixture()).status_code,200)
-        q=self.state()['quotes'][0]
-        self.assertEqual(q['price'],10);self.assertEqual(q['ask'],10.01);self.assertEqual(q['volume'],2e6)
-        self.assertGreater(q['score'],50);self.assertLess(q['coverage'],100)
-        self.assertEqual(self.upload(fixture('10,10','10:05:00')).status_code,200)
-        self.assertEqual(len(self.state()['history']['BBVA']),2)
-        self.upload(fixture('9,90','09:50:00'))
-        self.assertEqual(self.state()['quotes'][0]['price'],10.1)
-    def test_rejects_bad(self):
-        self.assertEqual(self.upload(b'Foo,Bar\nx,y').status_code,400)
-    def test_paper(self):
-        old=(server.now().date()-timedelta(days=1)).isoformat()
-        self.upload(fixture(),old)
-        self.assertEqual(self.client.post('/api/trade',json={'ticker':'BBVA','action':'buy','qty':10}).status_code,400)
-        p=self.client.post('/api/trade',json={'ticker':'BBVA','action':'buy','qty':10,'historical':True})
-        self.assertEqual(p.status_code,200);self.assertAlmostEqual(p.json['trade']['net'],-101.1)
-        p=self.client.post('/api/trade',json={'ticker':'BBVA','action':'sell','qty':10,'historical':True})
-        self.assertEqual(p.status_code,200);self.assertAlmostEqual(p.json['trade']['net'],98.9)
-        self.assertEqual(self.client.post('/api/trade',json={'ticker':'BBVA','action':'sell','qty':1,'historical':True}).status_code,400)
-    def test_news(self):
-        self.upload(fixture())
-        r=self.client.post('/api/news',json={'ticker':'BBVA','title':'BBVA eleva previsiones','session':self.day})
-        self.assertEqual(r.status_code,200);self.assertEqual(self.state()['quotes'][0]['news'][0]['sentiment'],1)
-    def test_prediction_tracking(self):
-        csv1=fixture().replace(b'Banco prueba,BBVA',b'Banco prueba,BBVA')
-        peer=fixture().splitlines()[1].replace(b'Banco prueba,BBVA',b'Santander,SAN')
-        self.assertEqual(self.upload(csv1+peer+b'\n').status_code,200)
-        preds=self.state()['predictions']
-        self.assertTrue(preds)
-        self.assertIsNone(preds[0]['result'])
-        self.upload(fixture('10,10','10:20:00'))
-        self.assertTrue(any(x['result'] is not None for x in self.state()['predictions']))
-    def test_home(self):
-        with self.client.get('/') as r:
-            self.assertEqual(r.status_code,200);self.assertIn(b'IBEX',r.data)
-    def test_auth(self):
-        server.PASSWORD='test-password'
-        self.assertEqual(self.client.get('/').status_code,401)
-        self.assertEqual(self.client.get('/health').status_code,200)
-        import base64
-        with self.client.get('/',headers={'Authorization':'Basic '+base64.b64encode(b'admin:test-password').decode()}) as r:
-            self.assertEqual(r.status_code,200)
-if __name__=='__main__':unittest.main()
+import os,tempfile,io,json,zipfile,unittest,sqlite3
+from pathlib import Path
+from unittest.mock import patch
+from datetime import datetime,timedelta
+import server,archivo
+TOKEN='local-only-test-'+'X'*20
+class Radar(unittest.TestCase):
+ def setUp(self):
+    work=tempfile.TemporaryDirectory()
+    self.addCleanup(work.cleanup)
+    self.path=Path(work.name)
+    self.start=datetime.fromisoformat('2027-01-04T09:00:00+01:00')
+    self.when=self.start
+    for p in (patch.object(server,'DB',str(self.path/'test.db')),patch.object(server,'PASSWORD',''),patch.object(server,'now',lambda:self.when),patch.dict(os.environ,{'RADAR_INGEST_TOKEN':TOKEN,'RENDER':'','RADAR_BACKUP_DIR':''})):
+        p.start();self.addCleanup(p.stop)
+    self.web=server.app.test_client()
+ def send(self,m=1,p=10,t='GRF',volume=1e5):
+    self.when=self.start+timedelta(minutes=m)
+    q=dict(ticker=t,price=p,currency='EUR',volume=volume,timestamp=self.when.isoformat(),change=1.5)
+    r=self.web.post('/api/quotes',json={'source':'investing-browser','quotes':[q]},headers={'Authorization':'Bearer '+TOKEN})
+    self.assertEqual(r.status_code,200,r.data)
+ def test_3001(self):
+    with server.db() as c:
+        for i in range(3001):
+            ts=(self.when+timedelta(seconds=i)).isoformat()
+            archivo.save(c,{'BBVA':dict(price=10,volume=100,timestamp=ts,source='investing-browser',universe='ibex',imported=ts)})
+    batch=self.web.get('/api/archivo/cambios').json
+    self.assertTrue(batch['more'])
+    self.assertEqual(len(batch['rows']),750)
+    with server.db() as c:self.assertEqual(c.execute('select count(*) from ticks').fetchone()[0],3001)
+ def test_duplicate(self):
+    self.send(5);self.send(5);self.send(1);self.send(31,11)
+    self.assertEqual(len(self.web.get('/api/archivo/cambios').json['rows']),3)
+    self.assertEqual(self.web.get('/api/series').json['data']['2027-01-04']['GRF'][:2],[10,11])
+ def test_security(self):
+    self.assertEqual(self.web.post('/api/quotes',json={}).status_code,401)
+    with patch.object(server,'PASSWORD','test'):
+        for p in ('/','/api/series','/api/radar','/api/exportar','/api/archivo/cambios','/static/base.js'):
+            self.assertEqual(self.web.get(p).status_code,401)
+ def test_signal(self):
+    r=self.web.post('/api/aviso',json=dict(t='GRF',level=10.51,factor=1.5))
+    self.assertEqual(r.status_code,200)
+    for i in range(17):self.send(i,10.52 if i>14 else 10,'GRF',1000000*(i+1))
+    live=self.web.get('/api/radar').json
+    self.assertEqual(len(live['events']),1)
+    self.assertEqual(live['market']['GRF']['score'],100)
+    self.send(30,11)
+    self.assertAlmostEqual(self.web.get('/api/series').json['signals'][0]['values'][0],100*(11/10.52-1))
+    self.when+=timedelta(minutes=3)
+    self.assertFalse(self.web.get('/api/radar').json['market']['GRF']['fresh'])
+ def test_no_volume(self):
+    self.send(1,9);self.send(2,15)
+    self.assertFalse(self.web.get('/api/radar').json['events'])
+ def test_history(self):
+    self.send()
+    with self.web.get('/api/copia') as r:(self.path/'copy').write_bytes(r.data)
+    with sqlite3.connect(self.path/'copy') as c:self.assertEqual(c.execute('select count(*) from ticks').fetchone()[0],1)
+    with self.web.get('/api/exportar') as res,zipfile.ZipFile(io.BytesIO(res.data)) as z:
+        self.assertIsNone(z.testzip())
+        self.assertEqual(json.loads(z.read('capturas.jsonl'))['volume'],1e5)
+    self.assertEqual(len(self.web.get('/api/archivo/fechas').json),131)
+ def test_bad_rule(self):
+    for p in [0,'x',-3,1e9]:
+        self.assertEqual(self.web.post('/api/aviso',json=dict(t='IDR',level=p,factor=2)).status_code,400)

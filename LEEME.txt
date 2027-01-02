@@ -1,0 +1,84 @@
+IBEX RADAR 3.0     |     GUÍA DE INICIO
+========================================
+
+PRUEBA EN WINDOWS
+Descomprime el ZIP en una carpeta nueva. Abre Iniciar_Windows.bat.
+Necesitas Python 3.12 y conexión la primera vez para instalar las dependencias.
+El navegador abrirá http://127.0.0.1:8000. Mantén abierta la consola.
+Para ver solo el diseño y probar la tabla y el simulador sin instalar Python,
+puedes abrir index.html directamente con Chrome. En ese caso no hay servidor,
+avisos activos ni sincronización. No muevas index.html fuera de la carpeta.
+
+La tabla abre con los datos del PDF. Pulsa una cifra y luego Simular esta
+franja. El simulador respeta los días comunes de la selección. Al cambiar
+el valor, la franja o el periodo, se utiliza la muestra individual.
+El capital de 1.500 €, la comisión de 1 € y el coste de 0,10 % por lado
+son supuestos editables. El precio no garantiza una ejecución. No se envían
+órdenes de bolsa. No hay conexión al bróker ni alertas al móvil.
+
+CONEXIÓN QUE YA TIENES
+La extensión sigue enviando a https://radar-ibex.onrender.com/api/quotes.
+No reinstales la extensión. Se incluye una copia de referencia sin cambios.
+El servidor local y el de Render tienen archivos diferentes. La prueba local
+no redirige el receptor. Para ver cotizaciones nuevas en esta interfaz hay
+que actualizar el servicio existente conservando dominio y token.
+
+EN RENDER
+1. Guarda una copia externa del código y los datos del servicio antiguo
+   ANTES de desplegar. Si existe la función de copia SQLite, úsala.
+   Un reinicio con disco efímero puede borrar los datos del servidor.
+2. Actualiza la raíz del proyecto privado que utiliza el servicio existente.
+   Conserva APP_USER, APP_PASSWORD y RADAR_INGEST_TOKEN. No publiques los
+   datos, los tokens, tus copias ni la base de datos. No crees un segundo
+   servicio desde render.yaml. Es una referencia para la configuración.
+3. Instalación con pip install -r requirements.txt
+   Arranque con gunicorn --workers 1 --threads 4 --timeout 90 server:app
+   Mantén un único proceso. La ruta de comprobación es /health.
+4. Si tienes disco persistente montado, por ejemplo, en /var/data, fija
+   RADAR_DB=/var/data/radar.sqlite3 y RADAR_BACKUP_DIR=/var/data/copias.
+   Especificar la ruta no crea un disco permanente. Las copias automáticas
+   se inician con la primera recepción del día y se conservan las tres últimas.
+   El plan gratuito indicado en la plantilla no incluye este disco.
+5. Con la tabla de Investing y la web del radar abiertas, comprueba en
+   horario de mercado el contador de precios recientes y la hora de cada
+   acción. Revisa la cobertura y el retraso frente a tu bróker.
+
+AL FINAL DE LA SESIÓN
+Pulsa Guardar sesión. El CSV por día contiene las capturas sincronizadas con
+este navegador. El botón de varias sesiones genera un .jsonl.gz que puedes
+adjuntar a ChatGPT. El ZIP de servidor reúne las velas históricas y las
+capturas disponibles en el servidor. La copia de SQLite incluye datos privados.
+
+La web copia los registros del servidor cada diez segundos mientras está
+activa. Se guardan en IndexedDB, en el perfil y la dirección que utilizas.
+Si la conexión cae, no cierres la pestaña hasta descargar lo ya copiado.
+No se puede recuperar lo que no haya llegado al servidor ni registros borrados
+antes de sincronizarse. Evita la navegación privada. Exporta una copia al
+terminar el día y antes de borrar los datos del sitio o cambiar de ordenador.
+Para recuperar .jsonl.gz en Windows, ejecuta una vez Iniciar_Windows.bat,
+cierra el servidor, conserva la base anterior y abre Importar_Windows.bat.
+Las capturas recuperadas se incorporan a Franjas horarias sin emitir avisos.
+Los archivos BME se consideran prioritarios en fechas coincidentes.
+
+MÉTODO
+El paquete incluye 131 fechas BME / Sparcero, de julio a diciembre de 2026,
+en hora final UTC. La tabla usa hora de Madrid. Hay 1.452.889 velas de un
+minuto de las 35 empresas del fichero. No hay una serie independiente del índice.
+Los saltos nocturnos usan el último cierre y la primera apertura disponible
+en los primeros cinco minutos de la sesión siguiente. La comparación usa
+solo días con ambos datos y cierre. No se ajustan dividendos.
+La referencia técnica histórica usa 20 y 50 cierres. Para avisos se usa
+el máximo observado de las 20 sesiones guardadas anteriores o el máximo
+de los últimos 20 cierres BME hasta reunir esas sesiones. Se puede cambiar
+el nivel y el multiplicador en Análisis individual. El volumen se estima
+por diferencia de acumulados en cinco minutos, con tolerancia de 30 segundos,
+sin saltos superiores a 90 segundos entre capturas. Se compara con la
+referencia histórica de la misma hora del informe de 2026. No equivale al
+flujo completo de operaciones del mercado. La referencia no se recalibra sola.
+Los filtros de horario son orientativos y no incluyen calendario de festivos.
+Las señales son experimentales. Las rentabilidades pasadas no garantizan
+resultados futuros. Uso privado.
+
+Pruebas con Python instalado en el entorno del proyecto
+python -m unittest
+node test_connector.js

@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: ibex-radar
+    name: radar-ibex
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
@@ -12,4 +12,6 @@ services:
       - key: APP_USER
         value: admin
       - key: APP_PASSWORD
+        generateValue: true
+      - key: RADAR_INGEST_TOKEN
         generateValue: true
